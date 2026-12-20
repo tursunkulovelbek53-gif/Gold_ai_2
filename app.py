@@ -195,7 +195,9 @@ try:
         fig.add_hline(y=tp, line_color="lime",
                       annotation_text="TAKE PROFIT")
 
-    fig.update_layout(
+    fig.update_layout(        dragmode="pan",
+        xaxis=dict(fixedrange=False),
+        yaxis=dict(fixedrange=False),
         template="plotly_dark",
         height=600,
         xaxis_rangeslider_visible=False,
