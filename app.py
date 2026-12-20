@@ -195,14 +195,31 @@ try:
         fig.add_hline(y=tp, line_color="lime",
                       annotation_text="TAKE PROFIT")
 
-    fig.update_layout(        dragmode="pan",
-        xaxis=dict(fixedrange=False),
-        yaxis=dict(fixedrange=False),
+
+    fig.update_layout(
         template="plotly_dark",
-        height=600,
+        height=700,
+        dragmode="pan",
         xaxis_rangeslider_visible=False,
-        margin=dict(l=10,r=10,t=35,b=10)
+        xaxis=dict(
+            fixedrange=False,
+            showgrid=False,
+            rangeslider=dict(visible=False)
+        ),
+        yaxis=dict(
+            fixedrange=False,
+            side="right",
+            showgrid=True,
+            autorange=True
+        ),
+        margin=dict(l=10, r=55, t=40, b=30),
+        legend=dict(
+            orientation="h",
+            y=1.02,
+            x=0
+        )
     )
+
 
     st.plotly_chart(fig, use_container_width=True)
 
