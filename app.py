@@ -1,291 +1,625 @@
 
-import streamlit as st
-import yfinance as yf
-import pandas as pd
-import numpy as np
-import plotly.graph_objects as go
+import os
+from dataclasses import dataclass
+from dotenv import load_dotenv
 
-st.set_page_config(
-    page_title="GOLD AI PRO",
-    page_icon="🥇",
-    layout="wide"
+load_dotenv()
+
+@dataclass(frozen=True)
+class Settings:
+    app_name: str = "GOLD AI PRO"
+    api_key: str = os.getenv("TWELVE_DATA_API_KEY", "").strip()
+    symbol: str = os.getenv("GOLD_SYMBOL", "XAU/USD").strip()
+    provider: str = os.getenv("MARKET_DATA_PROVIDER", "twelvedata").strip().lower()
+    cache_seconds: int = int(os.getenv("CACHE_SECONDS", "20"))
+    allowed_origins: str = os.getenv("ALLOWED_ORIGINS", "*")
+
+settings = Settings()
+
+from __future__ import annotations
+
+import time
+import httpx
+
+from typing import Any
+from .config import settings
+
+BASE_URL = "https://api.twelvedata.com"
+
+INTERVALS = {
+    "1min",
+    "5min",
+    "15min",
+    "30min",
+    "1h",
+    "4h"
+}
+
+class MarketDataError(Exception):
+    pass
+
+
+_cache: dict[
+    tuple[str, int],
+    tuple[float, list[dict[str, Any]]]
+] = {}
+
+
+async def get_candles(
+    interval: str = "5min",
+    outputsize: int = 300
+) -> list[dict[str, Any]]:
+
+    if interval not in INTERVALS:
+        raise MarketDataError(
+            f"Timeframe noto‘g‘ri: {interval}"
+        )
+
+    if not settings.api_key:
+        raise MarketDataError(
+            "TWELVE_DATA_API_KEY sozlanmagan. "
+            "backend/.env fayliga API kalit kiriting."
+        )
+
+    outputsize = max(
+        50,
+        min(int(outputsize), 1000)
+    )
+
+    cache_key = (interval, outputsize)
+    now = time.time()
+
+    cached = _cache.get(cache_key)
+
+    if cached and now - cached[0] < settings.cache_seconds:
+        return cached[1]
+
+    params = {
+        "symbol": settings.symbol,
+        "interval": interval,
+        "outputsize": outputsize,
+        "apikey": settings.api_key,
+        "format": "JSON",
+        "order": "ASC",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(
+                f"{BASE_URL}/time_series",
+                params=params
+            )
+
+            response.raise_for_status()
+            payload = response.json()
+
+    except httpx.TimeoutException as exc:
+        raise MarketDataError(
+            "Bozor ma’lumotlari serveri javob bermadi."
+        ) from exc
+
+    except httpx.HTTPError as exc:
+        raise MarketDataError(
+            f"Ulanish xatosi: {exc}"
+        ) from exc
+
+    if isinstance(payload, dict) and payload.get("status") == "error":
+        message = payload.get(
+            "message",
+            "API so‘rovi rad etildi."
+        )
+
+        raise MarketDataError(
+            f"Twelve Data: {message}. "
+            "API tarifini va XAU/USD ruxsatini tekshiring."
+        )
+
+    values = (
+        payload.get("values")
+        if isinstance(payload, dict)
+        else None
+    )
+
+    if not isinstance(values, list) or not values:
+        raise MarketDataError(
+            "API shamlar qaytarmadi. "
+            "XAU/USD va timeframe sozlamalarini tekshiring."
+        )
+
+    from datetime import datetime, timezone
+
+    candles = []
+
+    for item in values:
+        try:
+            dt = datetime.fromisoformat(
+                item["datetime"].replace("Z", "+00:00")
+            )
+
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+
+            candles.append({
+                "time": int(dt.timestamp()),
+                "open": float(item["open"]),
+                "high": float(item["high"]),
+                "low": float(item["low"]),
+                "close": float(item["close"]),
+            })
+
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    candles.sort(key=lambda x: x["time"])
+
+    unique = {}
+
+    for candle in candles:
+        if (
+            candle["low"]
+            <= min(candle["open"], candle["close"])
+            <= max(candle["open"], candle["close"])
+            <= candle["high"]
+        ):
+            unique[candle["time"]] = candle
+
+    result = list(unique.values())
+
+    if len(result) < 30:
+        raise MarketDataError(
+            "Tahlil uchun yetarli sham kelmadi."
+        )
+
+    _cache[cache_key] = (now, result)
+
+    return result
+
+from __future__ import annotations
+
+from typing import Any
+
+
+def calculate_atr(
+    candles: list[dict[str, Any]],
+    period: int = 14
+) -> float:
+
+    if len(candles) < period + 1:
+        return 0.0
+
+    true_ranges = []
+
+    for i in range(1, len(candles)):
+        current = candles[i]
+        previous = candles[i - 1]
+
+        tr = max(
+            current["high"] - current["low"],
+            abs(current["high"] - previous["close"]),
+            abs(current["low"] - previous["close"])
+        )
+
+        true_ranges.append(tr)
+
+    return sum(true_ranges[-period:]) / period
+
+
+def detect_swings(candles):
+
+    swing_highs = []
+    swing_lows = []
+
+    for i in range(2, len(candles) - 2):
+
+        window = candles[i - 2:i + 3]
+
+        if candles[i]["high"] == max(
+            x["high"] for x in window
+        ):
+            swing_highs.append({
+                "index": i,
+                "price": candles[i]["high"]
+            })
+
+        if candles[i]["low"] == min(
+            x["low"] for x in window
+        ):
+            swing_lows.append({
+                "index": i,
+                "price": candles[i]["low"]
+            })
+
+    return swing_highs, swing_lows
+
+
+def detect_fvg(candles, lookback=25):
+
+    bullish = []
+    bearish = []
+
+    start = max(2, len(candles) - lookback)
+
+    for i in range(start, len(candles)):
+
+        first = candles[i - 2]
+        third = candles[i]
+
+        # Bullish Fair Value Gap
+        if third["low"] > first["high"]:
+
+            bullish.append({
+                "low": round(first["high"], 3),
+                "high": round(third["low"], 3),
+                "index": i
+            })
+
+        # Bearish Fair Value Gap
+        if third["high"] < first["low"]:
+
+            bearish.append({
+                "low": round(third["high"], 3),
+                "high": round(first["low"], 3),
+                "index": i
+            })
+
+    return bullish, bearish
+
+
+def analyze(candles):
+
+    if len(candles) < 40:
+        raise ValueError(
+            "Tahlil uchun kamida 40 ta sham kerak."
+        )
+
+    last = candles[-1]
+    previous = candles[-2]
+
+    recent = candles[-30:]
+    prior = candles[-31:-1]
+
+    close = last["close"]
+
+    atr = calculate_atr(candles)
+
+    if atr <= 0:
+        raise ValueError("ATR hisoblanmadi.")
+
+    swing_highs, swing_lows = detect_swings(candles)
+
+    previous_high = (
+        swing_highs[-1]["price"]
+        if swing_highs
+        else max(x["high"] for x in prior)
+    )
+
+    previous_low = (
+        swing_lows[-1]["price"]
+        if swing_lows
+        else min(x["low"] for x in prior)
+    )
+
+    bullish_fvg, bearish_fvg = detect_fvg(candles)
+
+    # Market Structure
+    bullish_bos = close > previous_high
+    bearish_bos = close < previous_low
+
+    # Liquidity Sweep
+    liquidity_high = max(
+        x["high"] for x in prior[-10:]
+    )
+
+    liquidity_low = min(
+        x["low"] for x in prior[-10:]
+    )
+
+    bullish_sweep = (
+        last["low"] < liquidity_low
+        and close > liquidity_low
+    )
+
+    bearish_sweep = (
+        last["high"] > liquidity_high
+        and close < liquidity_high
+    )
+
+    # Premium / Discount
+    range_high = max(
+        x["high"] for x in recent
+    )
+
+    range_low = min(
+        x["low"] for x in recent
+    )
+
+    equilibrium = (
+        range_high + range_low
+    ) / 2
+
+    zone = (
+        "Discount"
+        if close < equilibrium
+        else "Premium"
+    )
+
+    # Confluence scoring
+    bullish_score = sum([
+        bullish_bos,
+        bullish_sweep,
+        bool(bullish_fvg),
+        zone == "Discount",
+        close > previous["close"]
+    ])
+
+    bearish_score = sum([
+        bearish_bos,
+        bearish_sweep,
+        bool(bearish_fvg),
+        zone == "Premium",
+        close < previous["close"]
+    ])
+
+    signal = "WAIT"
+    direction = 0
+
+    if (
+        bullish_score >= 4
+        and bullish_score >= bearish_score + 1
+    ):
+        signal = "BUY"
+        direction = 1
+
+    elif (
+        bearish_score >= 4
+        and bearish_score >= bullish_score + 1
+    ):
+        signal = "SELL"
+        direction = -1
+
+    # Trade Levels
+    entry = close
+    stop_loss = None
+    take_profits = []
+
+    if direction == 1:
+
+        stop_loss = min(
+            last["low"],
+            close - atr * 1.2
+        )
+
+        risk = max(
+            entry - stop_loss,
+            atr * 0.5
+        )
+
+        take_profits = [
+            round(entry + risk, 3),
+            round(entry + risk * 2, 3),
+            round(entry + risk * 3, 3)
+        ]
+
+    elif direction == -1:
+
+        stop_loss = max(
+            last["high"],
+            close + atr * 1.2
+        )
+
+        risk = max(
+            stop_loss - entry,
+            atr * 0.5
+        )
+
+        take_profits = [
+            round(entry - risk, 3),
+            round(entry - risk * 2, 3),
+            round(entry - risk * 3, 3)
+        ]
+
+    return {
+
+        "signal": signal,
+
+        "confidence_score": (
+            max(bullish_score, bearish_score) * 20
+        ),
+
+        "confidence_note": (
+            "Konfluensiya balli, foyda ehtimoli emas."
+        ),
+
+        "price": round(close, 3),
+
+        "time": last["time"],
+
+        "entry": (
+            round(entry, 3)
+            if direction else None
+        ),
+
+        "stop_loss": (
+            round(stop_loss, 3)
+            if stop_loss is not None else None
+        ),
+
+        "take_profits": take_profits,
+
+        "risk_reward": (
+            "1:1 / 1:2 / 1:3"
+            if direction else None
+        ),
+
+        "atr": round(atr, 3),
+
+        "market_structure": (
+            "Bullish BOS"
+            if bullish_bos
+            else "Bearish BOS"
+            if bearish_bos
+            else "No confirmed BOS"
+        ),
+
+        "liquidity": (
+            "Bullish sweep"
+            if bullish_sweep
+            else "Bearish sweep"
+            if bearish_sweep
+            else "No sweep detected"
+        ),
+
+        "range_zone": zone,
+
+        "bullish_fvg": bullish_fvg[-3:],
+
+        "bearish_fvg": bearish_fvg[-3:],
+
+        "scores": {
+            "bullish": bullish_score,
+            "bearish": bearish_score
+        },
+
+        "disclaimer": (
+            "Ta'limiy algoritmik tahlil. "
+            "Savdo foydasini kafolatlamaydi."
+        )
+    }
+
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
+from .config import settings
+from .provider import get_candles, MarketDataError
+from .analysis import analyze
+
+
+app = FastAPI(
+    title="GOLD AI PRO",
+    version="1.0.0",
+    description="Real XAUUSD data with ICT/SMC analysis."
 )
 
-st.markdown("""
-<style>
-.stApp {background:#080d18;color:#ffffff}
-h1 {color:#e8bd50;text-align:center}
-h2,h3 {color:#e8bd50}
-[data-testid="stMetric"] {
- background:#151f30;
- border:1px solid #29364b;
- padding:12px;
- border-radius:12px;
-}
-</style>
-""", unsafe_allow_html=True)
 
-st.title("🥇 GOLD AI PRO")
-st.caption("ICT + SMC | XAUUSD MARKET ANALYSIS")
+# CORS configuration
+origins = (
+    ["*"]
+    if settings.allowed_origins == "*"
+    else [
+        origin.strip()
+        for origin in settings.allowed_origins.split(",")
+        if origin.strip()
+    ]
+)
 
-tf = st.selectbox("TIMEFRAME", ["M5", "M15", "H1"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=False,
+    allow_methods=["GET"],
+    allow_headers=["*"]
+)
 
-settings = {
-    "M5": ("5m", "5d"),
-    "M15": ("15m", "30d"),
-    "H1": ("60m", "60d")
-}
 
-@st.cache_data(ttl=30)
-def load_data(interval, period):
-    d = yf.download(
-        "GC=F",
-        interval=interval,
-        period=period,
-        progress=False
+@app.get("/api/health")
+async def health():
+
+    return {
+        "status": "ok",
+        "provider": settings.provider,
+        "symbol": settings.symbol,
+        "api_key_configured": bool(settings.api_key)
+    }
+
+
+@app.get("/api/market")
+async def market(
+    interval: str = Query("5min"),
+    outputsize: int = Query(
+        300,
+        ge=50,
+        le=1000
     )
-    if isinstance(d.columns, pd.MultiIndex):
-        d.columns = d.columns.get_level_values(0)
-    return d.dropna()
+):
 
-if st.button("🔄 ANALYZE MARKET"):
-    st.cache_data.clear()
+    try:
 
-try:
-    df = load_data(*settings[tf])
-
-    if len(df) < 30:
-        st.error("Ma'lumot yetarli emas. Keyinroq qayta urinib ko'ring.")
-        st.stop()
-
-    df = df.copy()
-    df["EMA20"] = df["Close"].ewm(span=20).mean()
-    df["EMA50"] = df["Close"].ewm(span=50).mean()
-
-    high = df["High"].to_numpy(dtype=float)
-    low = df["Low"].to_numpy(dtype=float)
-    close = df["Close"].to_numpy(dtype=float)
-    opn = df["Open"].to_numpy(dtype=float)
-
-    price = close[-1]
-
-    # ATR
-    previous = np.roll(close, 1)
-    previous[0] = close[0]
-    tr = np.maximum(
-        high-low,
-        np.maximum(abs(high-previous), abs(low-previous))
-    )
-    atr = float(pd.Series(tr).rolling(14).mean().iloc[-1])
-
-    # FVG
-    fvg = []
-    for i in range(2, len(df)):
-        if low[i] > high[i-2]:
-            fvg.append(("BULLISH FVG", high[i-2], low[i], i))
-        elif high[i] < low[i-2]:
-            fvg.append(("BEARISH FVG", high[i], low[i-2], i))
-
-    # Swing points and market structure
-    swings_high = []
-    swings_low = []
-
-    for i in range(2, len(df)-2):
-        if high[i] > max(high[i-2:i]) and high[i] > max(high[i+1:i+3]):
-            swings_high.append((i, high[i]))
-        if low[i] < min(low[i-2:i]) and low[i] < min(low[i+1:i+3]):
-            swings_low.append((i, low[i]))
-
-    last_high = swings_high[-1][1] if swings_high else price
-    last_low = swings_low[-1][1] if swings_low else price
-
-    bos = "BULLISH BOS" if price > last_high else (
-        "BEARISH BOS" if price < last_low else "NO BOS"
-    )
-
-    trend = (
-        "BULLISH" if df["EMA20"].iloc[-1] > df["EMA50"].iloc[-1]
-        else "BEARISH"
-    )
-
-    # Order Block: last opposite candle before recent structure break
-    ob = None
-    start = max(1, len(df)-25)
-
-    for i in range(len(df)-1, start, -1):
-        if trend == "BULLISH" and opn[i] > close[i]:
-            ob = ("BULLISH OB", low[i], high[i])
-            break
-        if trend == "BEARISH" and opn[i] < close[i]:
-            ob = ("BEARISH OB", low[i], high[i])
-            break
-
-    # Signal: conservative trend and momentum confirmation
-    signal = "WAIT"
-    entry = price
-    sl = None
-    tp = None
-
-    if trend == "BULLISH" and close[-1] > close[-2] and close[-1] > opn[-1]:
-        signal = "BUY"
-        sl = price - 1.5*atr
-        tp = price + 3*atr
-
-    elif trend == "BEARISH" and close[-1] < close[-2] and close[-1] < opn[-1]:
-        signal = "SELL"
-        sl = price + 1.5*atr
-        tp = price - 3*atr
-
-    # Dashboard
-    a, b, c = st.columns(3)
-    a.metric("GOLD FUTURES", f"${price:.2f}")
-    b.metric("MARKET TREND", trend)
-    c.metric("AI SIGNAL", signal)
-st.subheader("📊 LIVE GOLD CHART")
-    
-    fig = go.Figure()
-
-    fig.add_trace(go.Candlestick(
-        x=df.index,
-        open=df["Open"],
-        high=df["High"],
-        low=df["Low"],
-        close=df["Close"],
-        name="GOLD"
-    ))
-
-    fig.add_trace(go.Scatter(
-        x=df.index, y=df["EMA20"],
-        name="EMA 20", line=dict(color="orange", width=1)
-    ))
-
-    fig.add_trace(go.Scatter(
-        x=df.index, y=df["EMA50"],
-        name="EMA 50", line=dict(color="cyan", width=1)
-    ))
-
-    # Recent FVG zones
-    for name, bottom, top, idx in fvg[-4:]:
-        color = "rgba(0,180,100,0.18)" if "BULLISH" in name else "rgba(220,50,50,0.18)"
-        fig.add_shape(
-            type="rect",
-            x0=df.index[idx], x1=df.index[-1],
-            y0=bottom, y1=top,
-            fillcolor=color,
-            line=dict(width=0)
+        candles = await get_candles(
+            interval,
+            outputsize
         )
 
-    # Order Block
-    if ob:
-        name, bottom, top = ob
-        fig.add_hrect(
-            y0=bottom, y1=top,
-            fillcolor="rgba(220,160,30,0.18)",
-            line_width=1,
-            annotation_text=name
+        return {
+            "symbol": settings.symbol,
+            "interval": interval,
+            "source": "Twelve Data",
+            "data_status": "live_api",
+            "candles": candles,
+            "last_price": candles[-1]["close"]
+        }
+
+    except MarketDataError as exc:
+
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc)
         )
 
-    # Trade levels
-    if sl is not None:
-        fig.add_hline(y=entry, line_color="white",
-                      annotation_text="ENTRY")
-        fig.add_hline(y=sl, line_color="red",
-                      annotation_text="STOP LOSS")
-        fig.add_hline(y=tp, line_color="lime",
-                      annotation_text="TAKE PROFIT")
 
+@app.get("/api/analyze")
+async def market_analysis(
+    interval: str = Query("5min")
+):
 
-    fig.update_layout(
-        template="plotly_dark",
-        height=700,
-        dragmode="pan",
-        xaxis_rangeslider_visible=False,
-        xaxis=dict(
-            fixedrange=False,
-            showgrid=False,
-            rangeslider=dict(visible=False)
-        ),
-        yaxis=dict(
-            fixedrange=False,
-            side="right",
-            showgrid=True,
-            autorange=True
-        ),
-        margin=dict(l=10, r=55, t=40, b=30),
-        legend=dict(
-            orientation="h",
-            y=1.02,
-            x=0
+    try:
+
+        candles = await get_candles(
+            interval,
+            300
         )
-    )
 
+        result = analyze(candles)
 
-    
-    st.subheader("📊 LIVE GOLD CHART")
+        result.update({
+            "symbol": settings.symbol,
+            "interval": interval,
+            "source": "Twelve Data",
+            "data_status": "live_api"
+        })
 
-    fig = go.Figure()
+        return result
 
-    fig.add_trace(go.Candlestick(
-        x=df.index,
-        open=df["Open"],
-        high=df["High"],
-        low=df["Low"],
-        close=df["Close"],
-        name="GOLD",
-        increasing_line_color="#D4AF37",
-        decreasing_line_color="#FF4545",
-        increasing_fillcolor="#D4AF37",
-        decreasing_fillcolor="#FF4545"
-    ))
+    except MarketDataError as exc:
 
-    fig.update_layout(
-        height=600,
-        template="plotly_dark",
-        paper_bgcolor="#080B12",
-        plot_bgcolor="#080B12",
-        font=dict(color="#D4AF37"),
-        xaxis_rangeslider_visible=False,
-        margin=dict(l=10, r=10, t=35, b=10),
-        xaxis=dict(
-            showgrid=True,
-            gridcolor="#202633"
-        ),
-        yaxis=dict(
-            showgrid=True,
-            gridcolor="#202633",
-            side="right"
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc)
         )
-    )
 
-    st.plotly_chart(fig, use_container_width=True)
+    except ValueError as exc:
+
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc)
+        )
 
 
-    st.write("**Market Structure:**", bos)
-    st.write("**Trend:**", trend)
-    st.write("**FVG zones found:**", len(fvg))
-    st.write("**Order Block:**", ob[0] if ob else "Not found")
+# Frontend hosting
+frontend_dir = (
+    Path(__file__).resolve().parents[2]
+    / "frontend"
+)
 
-    if fvg:
-        name, bottom, top, _ = fvg[-1]
-        st.write(f"**Latest FVG:** {name} | {bottom:.2f} - {top:.2f}")
+app.mount(
+    "/",
+    StaticFiles(
+        directory=frontend_dir,
+        html=True
+    ),
+    name="frontend"
+)
 
-    st.subheader("🎯 TRADE PLAN")
-
-    if signal != "WAIT":
-        x, y, z = st.columns(3)
-        x.metric("ENTRY", f"{entry:.2f}")
-        y.metric("STOP LOSS", f"{sl:.2f}")
-        z.metric("TAKE PROFIT", f"{tp:.2f}")
-    else:
-        st.warning("WAIT — Hozircha kirish uchun tasdiq yetarli emas.")
-
-    st.caption(
-        "Data: Yahoo Finance GC=F futures. "
-        "Bu qoida asosidagi texnik tahlil, haqiqiy AI modeli emas. "
-        "Signallar kafolatlanmaydi."
-    )
-
-except Exception as e:
-    st.error(f"Data error: {e}")
-    st.info("Internet yoki ma'lumot manbasini tekshiring.")
 
