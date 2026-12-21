@@ -141,9 +141,8 @@ try:
     a.metric("GOLD FUTURES", f"${price:.2f}")
     b.metric("MARKET TREND", trend)
     c.metric("AI SIGNAL", signal)
-
-    st.subheader("📊 LIVE GOLD CHART")
-
+st.subheader("📊 LIVE GOLD CHART")
+    
     fig = go.Figure()
 
     fig.add_trace(go.Candlestick(
