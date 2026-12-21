@@ -220,9 +220,45 @@ st.subheader("📊 LIVE GOLD CHART")
     )
 
 
+    
+    st.subheader("📊 LIVE GOLD CHART")
+
+    fig = go.Figure()
+
+    fig.add_trace(go.Candlestick(
+        x=df.index,
+        open=df["Open"],
+        high=df["High"],
+        low=df["Low"],
+        close=df["Close"],
+        name="GOLD",
+        increasing_line_color="#D4AF37",
+        decreasing_line_color="#FF4545",
+        increasing_fillcolor="#D4AF37",
+        decreasing_fillcolor="#FF4545"
+    ))
+
+    fig.update_layout(
+        height=600,
+        template="plotly_dark",
+        paper_bgcolor="#080B12",
+        plot_bgcolor="#080B12",
+        font=dict(color="#D4AF37"),
+        xaxis_rangeslider_visible=False,
+        margin=dict(l=10, r=10, t=35, b=10),
+        xaxis=dict(
+            showgrid=True,
+            gridcolor="#202633"
+        ),
+        yaxis=dict(
+            showgrid=True,
+            gridcolor="#202633",
+            side="right"
+        )
+    )
+
     st.plotly_chart(fig, use_container_width=True)
 
-    st.subheader("🧠 ICT + SMC ANALYSIS")
 
     st.write("**Market Structure:**", bos)
     st.write("**Trend:**", trend)
