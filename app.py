@@ -391,7 +391,15 @@ fig.update_layout(
     legend=dict(orientation="h", y=1.02)
 )
 
-st.plotly_chart(fig, use_container_width=True)
+st.plotly_chart(
+    fig,
+    use_container_width=True,
+    config={
+        "staticPlot": True,
+        "displayModeBar": False,
+        "scrollZoom": False
+    }
+)
 
 # Analysis details
 st.subheader("🔍 MARKET STRUCTURE")
