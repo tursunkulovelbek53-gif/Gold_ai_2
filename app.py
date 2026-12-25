@@ -1,426 +1,237 @@
 
 import streamlit as st
 import pandas as pd
-import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
-from datetime import datetime
 
 st.set_page_config(
     page_title="GOLD AI PRO",
     page_icon="🥇",
-    layout="wide"
+    layout="wide",
+    initial_sidebar_state="collapsed"
 )
 
 st.markdown("""
 <style>
-.stApp {
-    background: #090b10;
-    color: #f5f5f5;
-}
-section[data-testid="stSidebar"] {
-    background: #11151d;
-}
-h1, h2, h3 {
-    color: #e8bd58 !important;
-}
-.metric-card {
-    background: #151b25;
-    border: 1px solid #a98235;
-    border-radius: 12px;
-    padding: 15px;
-    margin-bottom: 10px;
-}
-.signal {
-    font-size: 30px;
-    font-weight: bold;
-    color: #e8bd58;
+.stApp {background:#080a0e;color:white;}
+header, footer {visibility:hidden;}
+.block-container {padding:0.5rem 0.4rem;}
+h1,h2,h3 {color:#e7bd58;}
+[data-testid="stMetric"] {
+ background:#151a22;
+ border:1px solid #8d7138;
+ border-radius:8px;
+ padding:8px;
 }
 </style>
 """, unsafe_allow_html=True)
 
-st.title("🥇 GOLD AI PRO")
-st.caption("REAL MARKET DATA • HYBRID ICT / SMC ANALYSIS")
-
-with st.sidebar:
-    st.header("⚙️ SETTINGS")
-    timeframe = st.selectbox(
-        "Timeframe",
-        ["M5", "M15", "H1"]
-    )
-    candles = st.slider(
-        "Grafikdagi shamlar",
-        50, 300, 150
-    )
-    refresh = st.button("🔄 Yangilash", use_container_width=True)
-    st.caption("Manba: Yahoo Finance GC=F")
-    st.caption("Ma'lumotlar kechikishi mumkin.")
-
 @st.cache_data(ttl=60)
-def load_data():
-    raw = yf.download(
+def get_data(interval):
+    df = yf.download(
         "GC=F",
-        period="5d",
-        interval="5m",
+        period="5d" if interval != "1h" else "1mo",
+        interval=interval,
         progress=False,
         auto_adjust=False
     )
-
-    if raw is None or raw.empty:
+    if df.empty:
         return pd.DataFrame()
 
-    if isinstance(raw.columns, pd.MultiIndex):
-        raw.columns = raw.columns.get_level_values(0)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
 
-    required = ["Open", "High", "Low", "Close"]
-    if not all(c in raw.columns for c in required):
-        return pd.DataFrame()
+    return df[["Open","High","Low","Close"]].dropna()
 
-    raw = raw[required].copy()
-    raw = raw.apply(pd.to_numeric, errors="coerce")
-    raw = raw.dropna()
+st.markdown(
+    "<h2 style='text-align:center;margin:0'>🥇 GOLD AI PRO</h2>",
+    unsafe_allow_html=True
+)
 
-    return raw
+tf = st.radio(
+    "TIMEFRAME",
+    ["M5","M15","H1"],
+    horizontal=True,
+    label_visibility="collapsed"
+)
 
-def prepare_timeframe(df, tf):
-    if tf == "M5":
-        return df.copy()
+interval = {"M5":"5m","M15":"15m","H1":"1h"}[tf]
 
-    rule = "15min" if tf == "M15" else "1h"
+with st.spinner("GOLD grafik yuklanmoqda..."):
+    df = get_data(interval)
 
-    result = df.resample(rule).agg({
-        "Open": "first",
-        "High": "max",
-        "Low": "min",
-        "Close": "last"
-    }).dropna()
-
-    return result
-
-def analyze(df):
-    d = df.copy()
-
-    d["EMA20"] = d["Close"].ewm(span=20).mean()
-    d["EMA50"] = d["Close"].ewm(span=50).mean()
-
-    d["ATR"] = (
-        d["High"].sub(d["Low"])
-        .rolling(14).mean()
-    )
-
-    d["PreviousHigh"] = d["High"].shift(1)
-    d["PreviousLow"] = d["Low"].shift(1)
-
-    last = d.iloc[-1]
-    prev = d.iloc[-2]
-
-    price = float(last["Close"])
-    atr = float(last["ATR"]) if pd.notna(last["ATR"]) else 0
-
-    bullish = 0
-    bearish = 0
-    events = []
-
-    # Trend
-    if last["EMA20"] > last["EMA50"]:
-        bullish += 1
-        trend = "BULLISH"
-    elif last["EMA20"] < last["EMA50"]:
-        bearish += 1
-        trend = "BEARISH"
-    else:
-        trend = "NEUTRAL"
-
-    # Market structure
-    recent_high = d["High"].iloc[-21:-1].max()
-    recent_low = d["Low"].iloc[-21:-1].min()
-
-    if price > recent_high:
-        bullish += 2
-        events.append("Bullish BOS")
-    elif price < recent_low:
-        bearish += 2
-        events.append("Bearish BOS")
-
-    # Liquidity sweep
-    if (
-        last["Low"] < prev["Low"]
-        and last["Close"] > prev["Low"]
-        and last["Close"] > last["Open"]
-    ):
-        bullish += 2
-        events.append("Sell-side liquidity sweep")
-
-    if (
-        last["High"] > prev["High"]
-        and last["Close"] < prev["High"]
-        and last["Close"] < last["Open"]
-    ):
-        bearish += 2
-        events.append("Buy-side liquidity sweep")
-
-    # Fair Value Gap
-    fvg_bull = None
-    fvg_bear = None
-
-    if len(d) >= 3:
-        a = d.iloc[-3]
-        c = d.iloc[-1]
-
-        if c["Low"] > a["High"]:
-            fvg_bull = (float(a["High"]), float(c["Low"]))
-            events.append("Bullish FVG")
-
-        if c["High"] < a["Low"]:
-            fvg_bear = (float(c["High"]), float(a["Low"]))
-            events.append("Bearish FVG")
-
-    # Signal
-    if bullish >= 3 and bullish > bearish:
-        signal = "BUY"
-        entry = price
-        sl = price - max(atr * 1.5, price * 0.001)
-        tp = price + (entry - sl) * 2
-
-    elif bearish >= 3 and bearish > bullish:
-        signal = "SELL"
-        entry = price
-        sl = price + max(atr * 1.5, price * 0.001)
-        tp = price - (sl - entry) * 2
-
-    else:
-        signal = "WAIT"
-        entry = sl = tp = None
-
-    confidence = min(
-        95,
-        int(50 + abs(bullish - bearish) * 10)
-    )
-
-    d["RecentHigh"] = recent_high
-    d["RecentLow"] = recent_low
-
-    return {
-        "data": d,
-        "price": price,
-        "trend": trend,
-        "signal": signal,
-        "entry": entry,
-        "sl": sl,
-        "tp": tp,
-        "confidence": confidence,
-        "events": events,
-        "bullish": bullish,
-        "bearish": bearish,
-        "fvg_bull": fvg_bull,
-        "fvg_bear": fvg_bear
-    }
-
-# Data loading
-try:
-    with st.spinner("Bozor ma'lumotlari yuklanmoqda..."):
-        base = load_data()
-
-    if base.empty:
-        st.error("Bozor ma'lumotlari kelmadi. Keyinroq qayta urinib ko'ring.")
-        st.stop()
-
-    df = prepare_timeframe(base, timeframe)
-
-    if len(df) < 55:
-        st.error("Tahlil uchun yetarli tarixiy shamlar mavjud emas.")
-        st.stop()
-
-    result = analyze(df)
-
-except Exception as e:
-    st.error("Ma'lumotlarni yuklash yoki tahlil qilishda xatolik.")
-    st.code(str(e))
+if df.empty or len(df) < 10:
+    st.error("Ma'lumot kelmadi. Keyinroq yangilang.")
     st.stop()
 
-# Header metrics
-st.caption(
-    "Oxirgi yangilanish: " +
-    datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-)
+df["EMA20"] = df["Close"].ewm(span=20).mean()
+df["EMA50"] = df["Close"].ewm(span=50).mean()
 
-c1, c2, c3 = st.columns(3)
+price = float(df["Close"].iloc[-1])
+ema20 = float(df["EMA20"].iloc[-1])
+ema50 = float(df["EMA50"].iloc[-1])
 
-with c1:
-    st.metric("GOLD PRICE", f"${result['price']:,.2f}")
+signal = "BUY" if ema20 > ema50 else "SELL" if ema20 < ema50 else "WAIT"
 
-with c2:
-    st.metric("MARKET TREND", result["trend"])
-
-with c3:
-    st.metric("AI SIGNAL", result["signal"])
-
-st.divider()
-
-# Signal panel
-st.subheader("🧠 HYBRID ICT + SMC ANALYSIS")
-
-s1, s2, s3 = st.columns(3)
-
-with s1:
-    st.markdown("**SIGNAL**")
-    st.markdown(
-        f"<div class='metric-card'><div class='signal'>{result['signal']}</div></div>",
-        unsafe_allow_html=True
-    )
-
-with s2:
-    st.markdown("**TREND**")
-    st.markdown(
-        f"<div class='metric-card'><div class='signal'>{result['trend']}</div></div>",
-        unsafe_allow_html=True
-    )
-
-with s3:
-    st.markdown("**CONFIDENCE SCORE**")
-    st.markdown(
-        f"<div class='metric-card'><div class='signal'>{result['confidence']}%</div></div>",
-        unsafe_allow_html=True
-    )
-
-# Entry SL TP
-st.subheader("🎯 TRADE LEVELS")
-
-a, b, c = st.columns(3)
-
-a.metric(
-    "ENTRY",
-    f"{result['entry']:.2f}" if result["entry"] is not None else "WAIT"
-)
-b.metric(
-    "STOP LOSS",
-    f"{result['sl']:.2f}" if result["sl"] is not None else "—"
-)
-c.metric(
-    "TAKE PROFIT",
-    f"{result['tp']:.2f}" if result["tp"] is not None else "—"
-)
-
-st.divider()
-
-# Chart
-st.subheader(f"📊 LIVE GOLD CHART — {timeframe}")
-
-chart = result["data"].tail(candles)
-
+# Grafik
 fig = go.Figure()
 
 fig.add_trace(go.Candlestick(
-    x=chart.index,
-    open=chart["Open"],
-    high=chart["High"],
-    low=chart["Low"],
-    close=chart["Close"],
-    name="GOLD"
+    x=df.index,
+    open=df["Open"],
+    high=df["High"],
+    low=df["Low"],
+    close=df["Close"],
+    name="XAUUSD"
 ))
 
 fig.add_trace(go.Scatter(
-    x=chart.index,
-    y=chart["EMA20"],
+    x=df.index, y=df["EMA20"],
     name="EMA 20",
-    line=dict(width=1)
+    line=dict(color="#e7bd58",width=1)
 ))
 
 fig.add_trace(go.Scatter(
-    x=chart.index,
-    y=chart["EMA50"],
+    x=df.index, y=df["EMA50"],
     name="EMA 50",
-    line=dict(width=1)
+    line=dict(color="#4da6ff",width=1)
 ))
+
+# FVG zonalari
+for i in range(2, len(df)):
+    a = df.iloc[i-2]
+    c = df.iloc[i]
+
+    if c["Low"] > a["High"]:
+        fig.add_shape(
+            type="rect",
+            x0=df.index[i-2],
+            x1=df.index[i],
+            y0=a["High"],
+            y1=c["Low"],
+            fillcolor="green",
+            opacity=0.18,
+            line_width=0
+        )
+
+    elif c["High"] < a["Low"]:
+        fig.add_shape(
+            type="rect",
+            x0=df.index[i-2],
+            x1=df.index[i],
+            y0=c["High"],
+            y1=a["Low"],
+            fillcolor="red",
+            opacity=0.18,
+            line_width=0
+        )
 
 # Liquidity levels
+recent_high = float(df["High"].tail(20).max())
+recent_low = float(df["Low"].tail(20).min())
+
 fig.add_hline(
-    y=float(result["data"]["RecentHigh"].iloc[-1]),
+    y=recent_high,
     line_dash="dot",
-    annotation_text="Liquidity High"
+    line_color="#e7bd58",
+    annotation_text="LIQUIDITY HIGH"
 )
 
 fig.add_hline(
-    y=float(result["data"]["RecentLow"].iloc[-1]),
+    y=recent_low,
     line_dash="dot",
-    annotation_text="Liquidity Low"
+    line_color="#e7bd58",
+    annotation_text="LIQUIDITY LOW"
 )
 
-# FVG zones
-if result["fvg_bull"]:
-    low, high = result["fvg_bull"]
-    fig.add_hrect(
-        y0=low, y1=high,
-        fillcolor="green",
-        opacity=0.16,
-        line_width=0,
-        annotation_text="Bullish FVG"
-    )
+# Fibonacci darajalari
+fib_enabled = st.checkbox("Fibonacci darajalarini ko'rsatish")
 
-if result["fvg_bear"]:
-    low, high = result["fvg_bear"]
-    fig.add_hrect(
-        y0=low, y1=high,
-        fillcolor="red",
-        opacity=0.16,
-        line_width=0,
-        annotation_text="Bearish FVG"
-    )
+if fib_enabled:
+    high = float(df["High"].tail(100).max())
+    low = float(df["Low"].tail(100).min())
+    diff = high - low
 
-# Trade lines
-for value, name in [
-    (result["entry"], "ENTRY"),
-    (result["sl"], "SL"),
-    (result["tp"], "TP")
-]:
-    if value is not None:
+    for level in [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1]:
+        y = high - diff * level
         fig.add_hline(
-            y=value,
+            y=y,
             line_dash="dash",
-            annotation_text=f"{name}: {value:.2f}"
+            line_color="#b58cff",
+            opacity=0.65,
+            annotation_text=f"Fib {level}"
         )
 
 fig.update_layout(
     template="plotly_dark",
-    height=650,
+    height=680,
+    paper_bgcolor="#080a0e",
+    plot_bgcolor="#080a0e",
+    margin=dict(l=5,r=5,t=15,b=5),
     xaxis_rangeslider_visible=False,
-    paper_bgcolor="#090b10",
-    plot_bgcolor="#090b10",
-    font=dict(color="#f5f5f5"),
-    margin=dict(l=10, r=10, t=35, b=10),
-    legend=dict(orientation="h", y=1.02)
+    dragmode="pan",
+    showlegend=False,
+    font=dict(color="white"),
+    xaxis=dict(
+        showgrid=True,
+        gridcolor="#202631"
+    ),
+    yaxis=dict(
+        side="right",
+        showgrid=True,
+        gridcolor="#202631"
+    )
 )
+
+fig.update_xaxes(
+    rangeslider_visible=False,
+    fixedrange=False
+)
+
+fig.update_yaxes(fixedrange=False)
+
+# Interaktiv chizish asboblari
+config = {
+    "displayModeBar": True,
+    "displaylogo": False,
+    "scrollZoom": True,
+    "editable": True,
+    "modeBarButtonsToAdd": [
+        "drawline",
+        "drawopenpath",
+        "drawclosedpath",
+        "drawrect",
+        "drawcircle",
+        "eraseshape"
+    ],
+    "modeBarButtonsToRemove": [
+        "select2d",
+        "lasso2d"
+    ],
+    "responsive": True
+}
 
 st.plotly_chart(
     fig,
     use_container_width=True,
-    config={
-        "staticPlot": True,
-        "displayModeBar": False,
-        "scrollZoom": False
-    }
+    config=config,
+    key="gold_chart"
 )
 
-# Analysis details
-st.subheader("🔍 MARKET STRUCTURE")
+# Minimal signal paneli
+c1, c2 = st.columns(2)
 
-if result["events"]:
-    for event in result["events"]:
-        st.write("•", event)
-else:
-    st.info("Hozircha aniq ICT/SMC hodisasi aniqlanmadi.")
+with c1:
+    st.metric("GOLD PRICE", f"${price:,.2f}")
 
-st.write("Bullish score:", result["bullish"])
-st.write("Bearish score:", result["bearish"])
+with c2:
+    st.metric("AI TREND", signal)
 
-st.divider()
-
-st.warning(
-    "Bu dastlabki algoritmik prototip. Signal kafolatlanmaydi. "
-    "FVG va liquidity avtomatik aniqlanishi dastlabki qoidalar asosida. "
-    "Order Block, CHoCH va to'liq ICT tasdig'i hali yakuniy emas. "
-    "Avval demo hisobda tekshiring."
+st.caption(
+    "GC=F futures ma'lumoti. Exness XAUUSD spot narxidan farq qilishi mumkin. "
+    "Bu dastlabki EMA signali, to'liq ICT/SMC tasdig'i emas."
 )
 
-st.caption("GOLD AI PRO • Personal Trading Analytics")
-
+if st.button("🔄 GRAFIKNI YANGILASH", use_container_width=True):
+    st.cache_data.clear()
+    st.rerun()
